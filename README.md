@@ -1328,7 +1328,7 @@ omen-wmi-boost-rebuild.PRE-sync    加"自动同步 + 防呆闸门"之前的重�
 **只想撤销 3.6 的重建脚本改造**（回到"只认 `/usr/src` 那份"的老行为）:
 
 ```fish
-FIXES=~/hyperx-16-power-fix   # 本仓库所在目录
+FIXES=~/Documents/Linux/hyperx-16-power-fix   # 本仓库所在目录
 B=$FIXES/backup/backup-20261001-power-budget
 sudo cp "$B/omen-wmi-boost-rebuild.PRE-sync" /usr/local/sbin/omen-wmi-boost-rebuild
 sudo chmod 755 /usr/local/sbin/omen-wmi-boost-rebuild

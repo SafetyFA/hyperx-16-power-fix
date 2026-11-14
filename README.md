@@ -174,6 +174,48 @@ cat /proc/cmdline
 
 **回退方法**: 再次编辑 `/etc/default/limine`，删除 `acpi_osi` 相关参数，然后 `sudo limine-update && sudo reboot`。
 
+> ⚠️ **注意：上面的写法在 limine 下实际不生效（2026-11-14 实测）。**
+>
+> `limine-entry-tool` 是 **ELF 二进制**，不是 bash 脚本，它解析 `/etc/default/limine`
+> 时**不套用 bash 的引号转义规则**，`\"` 会被原样保留。所以按上面一字不差地抄，
+> 最终 `/proc/cmdline` 里是：
+>
+> ```text
+> acpi_osi=\"Windows 2022\          ← 反斜杠是字面字符，结尾引号也丢了
+> ```
+>
+> 内核于是注册出一个错误的字符串：
+>
+> ```text
+> ACPI: Added _OSI(\"Windows 2022\)  ← 不等于 "Windows 2022"
+> ```
+>
+> 固件查 `_OSI("Windows 2022")` 永远匹配不上，**这个参数等于白设**。
+>
+> 这个坑极难自己发现：用 bash 手工 `source` 这份配置，解析结果是对的
+> （`acpi_osi="Windows 2022"`），只有真正走 limine 才会出错。
+>
+> **如果要写对**，用反斜杠转义空格，不要用引号：
+>
+> ```bash
+> KERNEL_CMDLINE[default]+="... acpi_osi=! acpi_osi=Windows\ 2022"
+> ```
+>
+> 验证两条都要过：
+>
+> ```fish
+> cat /proc/cmdline | grep -o 'acpi_osi.*'
+> # 对: acpi_osi=! acpi_osi=Windows 2022
+>
+> sudo journalctl -k | grep "Added _OSI"
+> # 对: ACPI: Added _OSI(Windows 2022)
+> ```
+>
+> **但本机实测：这个参数坏了也不影响 GPU 解锁。** `omen_wmi_boost` 走的是 HP 自己的
+> WMI 通道（CTGP/DTGP + `0x29` 整机预算），源码里没有任何 `_OSI` 依赖。
+> 本机从 2026-09-21 起参数就是坏的，GPU 照样能到 115W。
+> **改 ACPI 参数有进不去系统的风险，收益不明时不要动。**
+
 ---
 
 ### 步骤 2: 安装 omen_wmi_boost 模块

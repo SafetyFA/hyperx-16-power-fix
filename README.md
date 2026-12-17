@@ -112,7 +112,7 @@ EC 固件 `auto` 在本机轻载下很安静（约 1.45–1.63k RPM），但高 
 
 - 在 Noctalia 面板点击“省电 / 平衡 / 性能” → D-Bus profile 变化 → `ppd-watch` 自动调用对应
   `power-mode set ...`，CPU、GPU、PPD、风扇一起切换；
-- 用 niri 快捷键或命令行执行 `power-mode set ...` → 工具会调用 `powerprofilesctl set ...`，
+- 用命令行执行 `power-mode set ...` → 工具会调用 `powerprofilesctl set ...`，
   Noctalia 面板会同步显示对应档位；
 - 未接交流电时从 Noctalia 选择“性能”，`performance` 会被安全拒绝，并把 PPD 退回当前已保存档位
   对应的 profile，避免面板显示和实际状态不一致。
@@ -260,8 +260,6 @@ sudo ./install.sh --apply
 
 - 不删除旧 unit 文件，只停用/禁用并备份。
 - 不触碰 `omen-wmi-usb-s5-*` 安全单元和 `nvidia-powerd.service`。
-- 不自动修改 niri 配置；快捷键示例安装到
-  `/usr/local/share/doc/hyperx-power-mode/niri-binds.example.kdl`。
 - `/etc/systemd/system/nvidia-powerd.service.d/performance-order.conf` 仍然是无害空操作，可稍后手动清理。
 
 安装后需要重启一次，让 `auto_boost=0` 生效。重启后先检查，再首次切换：
@@ -294,23 +292,6 @@ power-mode ppd-watch
   GPU 温度，`--once` 只执行一次温度判断，用于调试。
 - `ppd-watch` 是 `hyperx-ppd-sync.service` 调用的常驻子命令，监听 Noctalia/PPD 的 `ActiveProfile` 变化。
 - 日志写到 `/var/log/hyperx-power-mode.log`（systemd 运行时同时进入 journal），每次写入都记录 `旧值 -> 新值`。
-
-## niri 集成
-
-将 `niri/binds.example.kdl` 合并到现有 `~/.config/niri/binds.kdl` 的 `binds { ... }` 块中：
-
-```kdl
-binds {
-    Mod+Alt+1 hotkey-overlay-title="功耗模式：静音" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "quiet"; }
-    Mod+Alt+2 hotkey-overlay-title="功耗模式：平衡" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "balanced"; }
-    Mod+Alt+3 hotkey-overlay-title="功耗模式：性能 115W" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "performance"; }
-}
-```
-
-Waybar 可直接调用非 root 的 `power-mode status --json`，不需要 sudo。
-
-如果继续使用截图里的 Noctalia“电源配置”面板，不需要再改它：`hyperx-ppd-sync.service` 会通过 PPD
-自动同步三档；niri 快捷键和 Noctalia 面板可以同时使用。
 
 ## 回滚
 

@@ -1,0 +1,4 @@
+# 安装到 /etc/sudoers.d/hyperx-power-mode，权限必须是 0440，并用 visudo -cf 校验。
+# 只允许当前用户以 root 执行三个精确的档位切换命令；不授予 shell、参数通配或任意 root 权限。
+# install.sh 安装时会把 @TARGET_USER@ 替换为实际用户名。
+@TARGET_USER@ ALL=(root) NOPASSWD: /usr/local/bin/power-mode set quiet, /usr/local/bin/power-mode set balanced, /usr/local/bin/power-mode set performance

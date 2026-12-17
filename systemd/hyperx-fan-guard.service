@@ -1,0 +1,15 @@
+[Unit]
+Description=Temperature-aware fan guard for HyperX OMEN three-mode profile
+After=multi-user.target
+ConditionPathExists=/sys/kernel/omen_wmi_boost/fan_state
+ConditionPathExists=/sys/kernel/omen_wmi_boost/fan_speed
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/power-mode fan-guard
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Reapply HyperX OMEN three-mode power profile after resume
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target nvidia-powerd.service power-profiles-daemon.service
+Wants=power-profiles-daemon.service nvidia-powerd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/power-mode reconcile
+TimeoutStartSec=60
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target

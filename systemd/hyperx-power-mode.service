@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply saved HyperX OMEN three-mode power profile
+Documentation=file:/usr/local/share/doc/hyperx-power-mode/README.md
+After=multi-user.target power-profiles-daemon.service nvidia-powerd.service
+Wants=power-profiles-daemon.service nvidia-powerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/power-mode reconcile
+ExecStop=/usr/local/bin/power-mode shutdown
+TimeoutStartSec=60
+TimeoutStopSec=30
+
+[Install]
+WantedBy=graphical.target

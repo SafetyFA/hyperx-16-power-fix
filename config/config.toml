@@ -1,0 +1,73 @@
+# HP HyperX OMEN 16-ap1xxx / RTX 5060 Laptop 三档功耗配置
+# 运行前请先阅读 README.md。除特别说明外，本配置只使用已在本机验证过的接口。
+
+[paths]
+sysfs = "/sys/kernel/omen_wmi_boost"
+module_sysfs = "/sys/module/omen_wmi_boost/parameters"
+state_dir = "/var/lib/hyperx-power-mode"
+log_file = "/var/log/hyperx-power-mode.log"
+hwmon_root = "/sys/class/hwmon"
+power_supply_root = "/sys/class/power_supply"
+
+[conflicts]
+# 这些旧策略服务会在运行时覆盖本工具写入的值；切换前必须停用。
+services = [
+  "omen-wmi-fan-control.service",
+  "cpu-power-limit.service",
+  "cpu-power-limit.timer",
+  "cpu-power-limit-refresh.service",
+  "omen-wmi-boost-verify.service",
+  "aggressive-fan.service",
+]
+
+[omen]
+# omen_wmi_boost 的模块参数把输入值除以 8 后写入 WMI 0x29 的 TPP 字节。
+# 1600 / 8 = 200，对应 OmenSuperHub 的 SetConcurrentTdp(200)。
+performance_power_budget_param = 1600
+
+# 8F06 当前已验证可用的值为 1（Victus S / V0 风格性能字节）。
+# 只有确认 WMI 0x28 返回的 ThermalPolicyVersion == 1 后，才改为 49 (0x31)。
+thermal_profile = 1
+
+# 不要重启 nvidia-powerd：本机实测重启会触发 `DPFC failed (2 8 13)`，
+# 把实际 enforced.power.limit 打回约 80W。performance 档改为：
+#   确保 nvidia-powerd 运行 -> 写 WMI performance -> 校验 enforced >= 110W
+#   未恢复时再写一次 WMI performance（仍不重启 nvidia-powerd）。
+#
+# 不在 quiet/balanced 中写 0x1A 热策略字节；只通过功耗上限与 CTGP/DTGP 降档。
+# 这样可避免在未确认热策略版本时盲写 0x30/0x31。
+
+[restore]
+# restore 子命令使用的保守系统配置，而不是盲写未知的 CPU 默认值。
+ppd = "balanced"
+
+[modes.quiet]
+ppd = "power-saver"
+cpu_stapm_mw = 25000
+cpu_fast_mw = 35000
+cpu_slow_mw = 25000
+# 尝试用 nvidia-smi -pl 30 限制 GPU；若当前驱动拒绝该命令，
+# 仍会关闭 CTGP/DTGP（基础上限约 80W）并继续应用低 CPU 功耗与自动风扇。
+gpu_watts = 30
+dynamic_boost = false
+
+[modes.balanced]
+ppd = "balanced"
+cpu_stapm_mw = 45000
+cpu_fast_mw = 55000
+cpu_slow_mw = 45000
+# 先用最稳、最安静的 80W 基础上限并关闭 Dynamic Boost。
+# 若以后确认 nvidia-smi -pl 可靠且需要日常动态加速，再改为 85 + true。
+gpu_watts = 80
+dynamic_boost = false
+
+[modes.performance]
+ppd = "performance"
+# 200W 适配器下，80W CPU + 115W GPU = 195W，与 Windows 双烤预算一致。
+# 若电源/固件仍限制到 160W，再降到 70/90/70 或检查 WMI 0x29。
+cpu_stapm_mw = 80000
+cpu_fast_mw = 100000
+cpu_slow_mw = 80000
+gpu_watts = 115
+dynamic_boost = true
+reapply_wmi_performance = true

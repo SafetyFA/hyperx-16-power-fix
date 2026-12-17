@@ -1,0 +1,7 @@
+// 将以下三行合并到现有 ~/.config/niri/binds.kdl 的 binds { ... } 块中。
+// 需要先按 README 安装 /etc/sudoers.d/hyperx-power-mode，且仅授权这三个精确命令。
+binds {
+    Mod+Alt+1 hotkey-overlay-title="功耗模式：静音" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "quiet"; }
+    Mod+Alt+2 hotkey-overlay-title="功耗模式：平衡" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "balanced"; }
+    Mod+Alt+3 hotkey-overlay-title="功耗模式：性能 115W" { spawn "sudo" "-n" "/usr/local/bin/power-mode" "set" "performance"; }
+}

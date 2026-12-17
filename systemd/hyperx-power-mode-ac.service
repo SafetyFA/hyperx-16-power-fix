@@ -1,0 +1,9 @@
+[Unit]
+Description=Downgrade HyperX OMEN power mode when AC is unplugged
+ConditionPathExists=/var/lib/hyperx-power-mode/state.json
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/power-mode power-event
+TimeoutStartSec=60

@@ -1,0 +1,4 @@
+# 安装到 /etc/udev/rules.d/90-hyperx-power-mode-ac.rules 后执行:
+#   sudo udevadm control --reload-rules
+# 本机 ACAD 的 udev 属性已确认包含 POWER_SUPPLY_TYPE=Mains。
+ACTION=="change", SUBSYSTEM=="power_supply", ENV{POWER_SUPPLY_TYPE}=="Mains", TAG+="systemd", ENV{SYSTEMD_WANTS}="hyperx-power-mode-ac.service"

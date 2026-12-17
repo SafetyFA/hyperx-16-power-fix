@@ -1,0 +1,1975 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Three-mode power profile manager for HP HyperX OMEN 16-ap1xxx.
+
+This tool is the policy layer only:
+- CPU package limits: ryzenadj (AMD SMU, needs root)
+- GPU ceiling: nvidia-smi -pl (needs root)
+- Dynamic Boost flags / 200 W TPP path: omen_wmi_boost sysfs (needs root)
+- CPU EPP/profile: power-profiles-daemon (needs root)
+- Fan: firmware auto mode via omen_wmi_boost sysfs
+
+It never writes raw EC registers or ACPI methods.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import dataclasses
+import datetime as dt
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Sequence
+
+MODES = ("quiet", "balanced", "performance")
+PPD_PROFILES = {"power-saver", "balanced", "performance"}
+DEFAULT_CONFIG = Path("/etc/hyperx-power-mode/config.toml")
+SCRIPT_CONFIG = Path(__file__).resolve().parent.parent / "config" / "config.toml"
+GPU_TOLERANCE_W = 0.75
+CPU_TOLERANCE_MW = 500
+PERFORMANCE_GPU_MARGIN_W = 5.0
+GPU_LIMIT_POLL_ATTEMPTS = 8
+GPU_LIMIT_POLL_INTERVAL_S = 0.35
+FAN_GUARD_GPU_REFRESH_TICKS = 2
+PPD_MONITOR_SERVICE = "org.freedesktop.UPower.PowerProfiles"
+PPD_MONITOR_PATH = "/org/freedesktop/UPower/PowerProfiles"
+PPD_TO_MODE = {
+    "power-saver": "quiet",
+    "balanced": "balanced",
+    "performance": "performance",
+}
+
+
+class PowerModeError(RuntimeError):
+    """Base error for power-mode operations."""
+
+
+class SafetyError(PowerModeError):
+    """A preflight or safety check rejected the operation."""
+
+
+class HardwareError(PowerModeError):
+    """A hardware or command operation failed or did not verify."""
+
+
+@dataclasses.dataclass(frozen=True)
+class ModeSpec:
+    ppd: str
+    cpu_stapm_mw: int
+    cpu_fast_mw: int
+    cpu_slow_mw: int
+    gpu_watts: int
+    dynamic_boost: bool
+    reapply_wmi_performance: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class Config:
+    sysfs: Path
+    module_sysfs: Path
+    state_dir: Path
+    log_file: Path
+    hwmon_root: Path
+    power_supply_root: Path
+    conflict_services: tuple[str, ...]
+    performance_power_budget_param: int
+    thermal_profile: int
+    restore_ppd: str
+    modes: Mapping[str, ModeSpec]
+
+    def mode(self, name: str) -> ModeSpec:
+        if name not in self.modes:
+            raise SafetyError(f"未知档位: {name}")
+        return self.modes[name]
+
+
+@dataclasses.dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _as_int(value: Any, name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 必须是整数，不是布尔值")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 必须是整数") from exc
+
+
+def _parse_mode(name: str, raw: Mapping[str, Any]) -> ModeSpec:
+    ppd = str(raw.get("ppd", "")).strip()
+    if ppd not in PPD_PROFILES:
+        raise ValueError(f"modes.{name}.ppd 必须是 {sorted(PPD_PROFILES)} 之一")
+    spec = ModeSpec(
+        ppd=ppd,
+        cpu_stapm_mw=_as_int(raw.get("cpu_stapm_mw"), f"modes.{name}.cpu_stapm_mw"),
+        cpu_fast_mw=_as_int(raw.get("cpu_fast_mw"), f"modes.{name}.cpu_fast_mw"),
+        cpu_slow_mw=_as_int(raw.get("cpu_slow_mw"), f"modes.{name}.cpu_slow_mw"),
+        gpu_watts=_as_int(raw.get("gpu_watts"), f"modes.{name}.gpu_watts"),
+        dynamic_boost=bool(raw.get("dynamic_boost", False)),
+        reapply_wmi_performance=bool(raw.get("reapply_wmi_performance", False)),
+    )
+    for field_name in ("cpu_stapm_mw", "cpu_fast_mw", "cpu_slow_mw", "gpu_watts"):
+        if getattr(spec, field_name) <= 0:
+            raise ValueError(f"modes.{name}.{field_name} 必须大于 0")
+    if spec.cpu_fast_mw < spec.cpu_stapm_mw or spec.cpu_fast_mw < spec.cpu_slow_mw:
+        raise ValueError(f"modes.{name}.cpu_fast_mw 不应低于 STAPM/SLOW")
+    return spec
+
+
+def load_config(path: Path) -> Config:
+    with path.open("rb") as handle:
+        raw = tomllib.load(handle)
+
+    paths = raw.get("paths", {})
+    omen = raw.get("omen", {})
+    restore = raw.get("restore", {})
+    conflict = raw.get("conflicts", {})
+    modes_raw = raw.get("modes", {})
+    missing = [mode for mode in MODES if mode not in modes_raw]
+    if missing:
+        raise ValueError(f"配置缺少档位: {', '.join(missing)}")
+
+    thermal_profile = _as_int(omen.get("thermal_profile", 1), "omen.thermal_profile")
+    if not 0 <= thermal_profile <= 0xFF:
+        raise ValueError("omen.thermal_profile 必须在 0..255 内")
+    budget = _as_int(
+        omen.get("performance_power_budget_param", 1600),
+        "omen.performance_power_budget_param",
+    )
+    if budget < 0:
+        raise ValueError("omen.performance_power_budget_param 不能为负")
+    restore_ppd = str(restore.get("ppd", "balanced"))
+    if restore_ppd not in PPD_PROFILES:
+        raise ValueError("restore.ppd 非法")
+    services = conflict.get("services", [])
+    if not isinstance(services, list) or not all(isinstance(x, str) for x in services):
+        raise ValueError("conflicts.services 必须是字符串数组")
+
+    return Config(
+        sysfs=Path(paths.get("sysfs", "/sys/kernel/omen_wmi_boost")),
+        module_sysfs=Path(
+            paths.get("module_sysfs", "/sys/module/omen_wmi_boost/parameters")
+        ),
+        state_dir=Path(paths.get("state_dir", "/var/lib/hyperx-power-mode")),
+        log_file=Path(paths.get("log_file", "/var/log/hyperx-power-mode.log")),
+        hwmon_root=Path(paths.get("hwmon_root", "/sys/class/hwmon")),
+        power_supply_root=Path(paths.get("power_supply_root", "/sys/class/power_supply")),
+        conflict_services=tuple(services),
+        performance_power_budget_param=budget,
+        thermal_profile=thermal_profile,
+        restore_ppd=restore_ppd,
+        modes={name: _parse_mode(name, modes_raw[name]) for name in MODES},
+    )
+
+
+class FileSystem:
+    """Tiny filesystem boundary so the manager can be tested without sysfs."""
+
+    def exists(self, path: Path) -> bool:
+        raise NotImplementedError
+
+    def read(self, path: Path) -> str:
+        raise NotImplementedError
+
+    def write(self, path: Path, text: str) -> None:
+        raise NotImplementedError
+
+    def mkdir(self, path: Path) -> None:
+        raise NotImplementedError
+
+    def iterdir(self, path: Path) -> list[Path]:
+        raise NotImplementedError
+
+
+class RealFileSystem(FileSystem):
+    def exists(self, path: Path) -> bool:
+        return path.exists()
+
+    def read(self, path: Path) -> str:
+        return path.read_text(encoding="utf-8")
+
+    def write(self, path: Path, text: str) -> None:
+        path.write_text(text, encoding="utf-8")
+
+    def mkdir(self, path: Path) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+
+    def iterdir(self, path: Path) -> list[Path]:
+        try:
+            return sorted(path.iterdir(), key=lambda item: str(item))
+        except OSError:
+            return []
+
+
+class CommandRunner:
+    def __init__(self, dry_run: bool = False) -> None:
+        self.dry_run = dry_run
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        timeout: float = 15,
+        mutating: bool = False,
+    ) -> CommandResult:
+        if mutating and self.dry_run:
+            return CommandResult(0, "", "")
+        try:
+            completed = subprocess.run(
+                list(argv),
+                text=True,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+            )
+            return CommandResult(
+                completed.returncode,
+                completed.stdout or "",
+                completed.stderr or "",
+            )
+        except FileNotFoundError as exc:
+            return CommandResult(127, "", str(exc))
+        except subprocess.TimeoutExpired as exc:
+            return CommandResult(124, "", f"timeout after {timeout}s: {exc}")
+
+
+def parse_optional_float(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"N/A", "[N/A]", "NA", "NOT SUPPORTED"}:
+        return None
+    try:
+        return float(text.removesuffix("W").removesuffix("C").strip())
+    except ValueError:
+        return None
+
+
+def parse_kv(text: str | None) -> dict[str, str]:
+    """Parse both `key=value` lines and single-line `k=v k=v` sysfs output."""
+    result: dict[str, str] = {}
+    if not text:
+        return result
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "=" in line:
+            # omen_wmi_boost gpu_state is one line: "ctgp=1 dtgp=1 dstate=0".
+            # fan_state uses one key=value per line. Handle both without
+            # depending on multi-word values (none of these sysfs files have).
+            tokens = line.split()
+            parsed = False
+            for token in tokens:
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    result[key.strip()] = value.strip()
+                    parsed = True
+            if parsed:
+                continue
+        if ":" in line:
+            key, value = line.split(":", 1)
+            result[key.strip()] = value.strip()
+    return result
+
+
+def format_state(ctgp: int | None, dtgp: int | None) -> str:
+    if ctgp is None or dtgp is None:
+        return "unknown"
+    return f"ctgp={ctgp},dtgp={dtgp}"
+
+
+def format_cpu_limits(limits: Mapping[str, int] | None) -> str:
+    if not limits:
+        return "unknown"
+    parts = []
+    for key, label in (("stapm_mw", "stapm"), ("fast_mw", "fast"), ("slow_mw", "slow")):
+        if key in limits:
+            parts.append(f"{label}={limits[key] / 1000:.1f}W")
+    return " ".join(parts) or "unknown"
+
+
+def parse_thermal_profile(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(value.strip(), 0)
+    except ValueError:
+        return None
+
+
+def fan_guard_target(
+    cpu_c: float | None,
+    gpu_c: float | None,
+    *,
+    active: bool,
+) -> tuple[bool, int | None]:
+    """Choose manual fan speed (raw 15..50) or return to firmware auto.
+
+    Hysteresis keeps library/idle use quiet: manual mode activates at
+    CPU 70C or GPU 65C, and returns to auto only after cooling to CPU 62C
+    and GPU 55C. At high load the curve ramps to full speed.
+    """
+    if cpu_c is None and gpu_c is None:
+        return False, None
+
+    if not active:
+        hot = (cpu_c is not None and cpu_c >= 70.0) or (
+            gpu_c is not None and gpu_c >= 65.0
+        )
+        if not hot:
+            return False, None
+        active = True
+    else:
+        cool = (cpu_c is None or cpu_c <= 62.0) and (
+            gpu_c is None or gpu_c <= 55.0
+        )
+        if cool:
+            return False, None
+
+    def cpu_speed(temp: float | None) -> int:
+        if temp is None:
+            return 20
+        if temp >= 92.0:
+            return 50
+        if temp >= 87.0:
+            return 45
+        if temp >= 81.0:
+            return 38
+        if temp >= 75.0:
+            return 32
+        if temp >= 70.0:
+            return 26
+        if temp >= 64.0:
+            return 22
+        return 20
+
+    def gpu_speed(temp: float | None) -> int:
+        if temp is None:
+            return 20
+        if temp >= 85.0:
+            return 50
+        if temp >= 79.0:
+            return 45
+        if temp >= 73.0:
+            return 38
+        if temp >= 67.0:
+            return 32
+        if temp >= 61.0:
+            return 26
+        if temp >= 56.0:
+            return 22
+        return 20
+
+    return True, max(cpu_speed(cpu_c), gpu_speed(gpu_c))
+
+
+def parse_ppd_profile_signal(line: str) -> str | None:
+    """Extract ActiveProfile from a gdbus PropertiesChanged line."""
+    match = re.search(
+        r"['\"]?ActiveProfile['\"]?\s*:\s*<['\"]([^'\"]+)['\"]>",
+        line,
+    )
+    return match.group(1) if match else None
+
+
+def _parse_cpu_limits_output(output: str) -> dict[str, int] | None:
+    lark = {
+        "stapm_mw": "STAPM LIMIT",
+        "fast_mw": "PPT LIMIT FAST",
+        "slow_mw": "PPT LIMIT SLOW",
+    }
+    found: dict[str, int] = {}
+    for key, label in lark.items():
+        for line in output.splitlines():
+            if not re.match(rf"^\s*{re.escape(label)}\b", line, re.IGNORECASE):
+                continue
+            match = re.search(r"\|\s*([0-9]+(?:\.[0-9]+)?)", line)
+            if not match:
+                match = re.search(rf"{re.escape(label)}\s+([0-9]+(?:\.[0-9]+)?)", line, re.IGNORECASE)
+            if match:
+                found[key] = int(round(float(match.group(1))))
+                break
+    return found if len(found) == len(lark) else None
+
+
+class Manager:
+    def __init__(
+        self,
+        config: Config,
+        *,
+        runner: CommandRunner | None = None,
+        fs: FileSystem | None = None,
+        logger: logging.Logger | None = None,
+        dry_run: bool = False,
+        allow_conflicts: bool = False,
+        check_root: bool = True,
+        check_tools: bool = True,
+    ) -> None:
+        self.config = config
+        self.runner = runner or CommandRunner(dry_run=dry_run)
+        self.fs = fs or RealFileSystem()
+        self.logger = logger or logging.getLogger("hyperx-power-mode")
+        self.dry_run = dry_run
+        self.allow_conflicts = allow_conflicts
+        self.check_root = check_root
+        self.check_tools_enabled = check_tools
+        self._sleep = time.sleep
+        self.events: list[tuple[int, str]] = []
+
+    # ---------- logging and low-level reads ----------
+
+    def record(self, message: str, level: int = logging.INFO) -> None:
+        self.events.append((level, message))
+        self.logger.log(level, message)
+
+    def read_optional(self, path: Path) -> str | None:
+        try:
+            if self.fs.exists(path):
+                return self.fs.read(path).strip()
+        except OSError:
+            return None
+        return None
+
+    def read_module_param(self, name: str) -> str | None:
+        return self.read_optional(self.config.module_sysfs / name)
+
+    def read_wmi_state(self) -> dict[str, Any]:
+        raw = self.read_optional(self.config.sysfs / "gpu_state") or ""
+        kv = parse_kv(raw)
+        result: dict[str, Any] = {
+            "ctgp": None,
+            "dtgp": None,
+            "dstate": None,
+            "fan_mode": self.read_optional(self.config.sysfs / "fan_mode"),
+            "thermal_profile": parse_thermal_profile(
+                self.read_optional(self.config.sysfs / "thermal_profile")
+            ),
+            "power_budget": self.read_module_param("power_budget"),
+            "auto_boost": self.read_module_param("auto_boost"),
+        }
+        for key in ("ctgp", "dtgp", "dstate"):
+            try:
+                result[key] = int(kv[key]) if key in kv else None
+            except ValueError:
+                result[key] = None
+        return result
+
+    def read_ppd(self) -> str | None:
+        result = self.runner.run(["powerprofilesctl", "get"], timeout=8)
+        if result.returncode != 0:
+            return None
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        return lines[-1] if lines else None
+
+    def read_gpu(self) -> dict[str, Any]:
+        fields = [
+            "name",
+            "power.draw",
+            "enforced.power.limit",
+            "power.default_limit",
+            "power.min_limit",
+            "power.max_limit",
+            "temperature.gpu",
+            "utilization.gpu",
+        ]
+        result = self.runner.run(
+            [
+                "nvidia-smi",
+                f"--query-gpu={','.join(fields)}",
+                "--format=csv,noheader,nounits",
+            ],
+            timeout=12,
+        )
+        if result.returncode != 0:
+            raise HardwareError(
+                f"nvidia-smi 查询失败: {(result.stderr or result.stdout).strip() or result.returncode}"
+            )
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        if not lines:
+            raise HardwareError("nvidia-smi 没有返回 GPU 数据")
+        row = next(csv.reader([lines[0]], skipinitialspace=True))
+        if len(row) < len(fields):
+            raise HardwareError(f"nvidia-smi 返回列数异常: {lines[0]!r}")
+        row = [cell.strip() for cell in row]
+        return {
+            "name": row[0],
+            "power_draw_w": parse_optional_float(row[1]),
+            "enforced_limit_w": parse_optional_float(row[2]),
+            "default_limit_w": parse_optional_float(row[3]),
+            "min_limit_w": parse_optional_float(row[4]),
+            "max_limit_w": parse_optional_float(row[5]),
+            "temperature_c": parse_optional_float(row[6]),
+            "utilization_pct": parse_optional_float(row[7]),
+            "available": True,
+        }
+
+    def read_gpu_safe(self) -> tuple[dict[str, Any] | None, str | None]:
+        try:
+            return self.read_gpu(), None
+        except (PowerModeError, OSError) as exc:
+            return None, str(exc)
+
+    def read_cpu_limits(self) -> dict[str, int] | None:
+        result = self.runner.run(["ryzenadj", "-i"], timeout=15)
+        if result.returncode != 0:
+            return None
+        return _parse_cpu_limits_output(result.stdout)
+
+    def read_ac_online(self) -> bool | None:
+        found_mains = False
+        any_online = False
+        for entry in self.fs.iterdir(self.config.power_supply_root):
+            supply_type = self.read_optional(entry / "type")
+            if supply_type is None or supply_type.lower() != "mains":
+                continue
+            found_mains = True
+            online = self.read_optional(entry / "online")
+            if online == "1":
+                any_online = True
+        if not found_mains:
+            return None
+        return any_online
+
+    def read_cpu_temp(self) -> float | None:
+        for entry in self.fs.iterdir(self.config.hwmon_root):
+            name = self.read_optional(entry / "name")
+            if name != "k10temp":
+                continue
+            for child in self.fs.iterdir(entry):
+                if not child.name.startswith("temp") or not child.name.endswith("_label"):
+                    continue
+                if self.read_optional(child) != "Tctl":
+                    continue
+                input_path = child.with_name(child.name.removesuffix("_label") + "_input")
+                raw = self.read_optional(input_path)
+                if raw is None:
+                    return None
+                try:
+                    return int(raw) / 1000.0
+                except ValueError:
+                    return None
+        return None
+
+    def read_fans(self) -> dict[str, Any]:
+        state = parse_kv(self.read_optional(self.config.sysfs / "fan_state"))
+        fans: dict[str, Any] = {
+            "mode": state.get("mode"),
+            "manual_supported": state.get("manual_supported"),
+            "rpm": {},
+        }
+        for key, value in state.items():
+            if re.fullmatch(r"fan[0-9]+_rpm", key):
+                try:
+                    fans["rpm"][key] = int(value)
+                except ValueError:
+                    pass
+        if not fans["rpm"]:
+            for entry in self.fs.iterdir(self.config.hwmon_root):
+                name = self.read_optional(entry / "name")
+                hwmon_fans: dict[str, int] = {}
+                for child in self.fs.iterdir(entry):
+                    if re.fullmatch(r"fan[0-9]+_input", child.name):
+                        raw = self.read_optional(child)
+                        if raw is not None:
+                            try:
+                                hwmon_fans[child.name.removesuffix("_input")] = int(raw)
+                            except ValueError:
+                                pass
+                if hwmon_fans:
+                    fans["rpm"][name or entry.name] = hwmon_fans
+        return fans
+
+    def read_services(self, services: Iterable[str]) -> dict[str, bool]:
+        status: dict[str, bool] = {}
+        for service in services:
+            result = self.runner.run(["systemctl", "is-active", service], timeout=6)
+            text = (result.stdout or result.stderr).strip()
+            status[service] = result.returncode == 0 and text == "active"
+        return status
+
+    # ---------- state/baseline ----------
+
+    def _state_path(self, name: str) -> Path:
+        return self.config.state_dir / name
+
+    def read_json(self, name: str) -> dict[str, Any] | None:
+        raw = self.read_optional(self._state_path(name))
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def write_json(self, name: str, data: Mapping[str, Any]) -> None:
+        if self.dry_run:
+            return
+        self.fs.mkdir(self.config.state_dir)
+        self.fs.write(
+            self._state_path(name),
+            json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        )
+
+    def read_state(self) -> dict[str, Any] | None:
+        return self.read_json("state.json")
+
+    def capture_snapshot(self) -> dict[str, Any]:
+        gpu, gpu_error = self.read_gpu_safe()
+        return {
+            "captured_at": now_iso(),
+            "ac_online": self.read_ac_online(),
+            "ppd": self.read_ppd(),
+            "gpu": gpu,
+            "gpu_error": gpu_error,
+            "wmi": self.read_wmi_state(),
+            "cpu": self.read_cpu_limits(),
+        }
+
+    # ---------- safety / preflight ----------
+
+    def require_root(self) -> None:
+        if self.check_root and not self.dry_run and os.geteuid() != 0:
+            raise SafetyError(
+                "此操作需要 root 权限。请使用: sudo power-mode <子命令>（可先加 --dry-run 预览）"
+            )
+
+    def check_required_sysfs(self) -> None:
+        required = (
+            self.config.sysfs / "gpu_state",
+            self.config.sysfs / "fan_mode",
+            self.config.sysfs / "fan_state",
+            self.config.sysfs / "boost",
+            self.config.sysfs / "performance",
+            self.config.sysfs / "thermal_profile",
+            self.config.module_sysfs / "power_budget",
+        )
+        missing = [str(path) for path in required if not self.fs.exists(path)]
+        if missing:
+            raise SafetyError(
+                "omen_wmi_boost 接口不完整，缺少: " + ", ".join(missing)
+            )
+
+    def check_tools(self) -> None:
+        if not self.check_tools_enabled:
+            return
+        needed = ("nvidia-smi", "powerprofilesctl", "ryzenadj", "systemctl")
+        missing = [name for name in needed if shutil.which(name) is None]
+        if missing:
+            raise SafetyError("缺少命令: " + ", ".join(missing))
+
+    def check_conflicts(self) -> None:
+        active_map = self.read_services(self.config.conflict_services)
+        active = [name for name, is_active in active_map.items() if is_active]
+        if not active:
+            return
+        message = "检测到旧策略服务仍在运行，会覆盖本工具: " + ", ".join(active)
+        if self.allow_conflicts:
+            self.record(message + "（--allow-conflicts 已放行）", logging.WARNING)
+            return
+        raise SafetyError(
+            message
+            + "。请先禁用这些服务（例如 systemctl disable --now ...），再切换档位。"
+        )
+
+    def preflight(self, mode: str) -> ModeSpec:
+        self.require_root()
+        self.check_tools()
+        self.check_required_sysfs()
+        self.check_conflicts()
+        spec = self.config.mode(mode)
+
+        gpu = self.read_gpu()
+        minimum = gpu.get("min_limit_w")
+        maximum = gpu.get("max_limit_w")
+        if minimum is not None and spec.gpu_watts < minimum:
+            raise SafetyError(
+                f"{mode} 请求 GPU {spec.gpu_watts}W，低于 vBIOS 最小值 {minimum:.2f}W"
+            )
+        if maximum is not None and spec.gpu_watts > maximum:
+            raise SafetyError(
+                f"{mode} 请求 GPU {spec.gpu_watts}W，高于 vBIOS 最大值 {maximum:.2f}W"
+            )
+
+        ac_online = self.read_ac_online()
+        if mode == "performance" and ac_online is False:
+            raise SafetyError("未连接交流电源，拒绝启用 performance/115W 档位")
+
+        if ac_online is None and mode == "performance":
+            self.record("无法判断交流电源状态；performance 档位继续，请自行确认已接电", logging.WARNING)
+        return spec
+
+    # ---------- hardware writes ----------
+
+    def _set_fan_auto(self) -> None:
+        path = self.config.sysfs / "fan_mode"
+        before = self.read_optional(path)
+        if before == "auto":
+            return
+        self.record(f"fan_mode: {before or 'unknown'} -> auto")
+        if self.dry_run:
+            return
+        self.fs.write(path, "auto\n")
+        after = self.read_optional(path)
+        if after != "auto":
+            raise HardwareError(f"fan_mode 写入未生效: {after!r}")
+
+    def _set_fan_manual(self, speed: int) -> None:
+        state = parse_kv(self.read_optional(self.config.sysfs / "fan_state"))
+        try:
+            min_speed = int(state.get("speed_min", "15"))
+            max_speed = int(state.get("speed_max", "50"))
+        except ValueError:
+            min_speed, max_speed = 15, 50
+        speed = max(min_speed, min(max_speed, int(speed)))
+        mode_path = self.config.sysfs / "fan_mode"
+        speed_path = self.config.sysfs / "fan_speed"
+        before_mode = self.read_optional(mode_path)
+        before_speed = self.read_optional(speed_path)
+        if before_mode == "manual" and before_speed == str(speed):
+            return
+        if self.dry_run:
+            self.logger.info("fan_guard: would set fan_mode=manual fan_speed=%d", speed)
+            return
+        if before_mode != "manual":
+            self.fs.write(mode_path, "manual\n")
+        self.fs.write(speed_path, f"{speed}\n")
+        after_mode = self.read_optional(mode_path)
+        if after_mode != "manual":
+            raise HardwareError(f"fan_mode 切到 manual 未生效: {after_mode!r}")
+
+    def _set_boost(self, enable: bool) -> bool:
+        """Set CTGP/DTGP. Return True when a WMI write was needed."""
+        before = self.read_wmi_state()
+        want = 1 if enable else 0
+        if before["ctgp"] == want and before["dtgp"] == want:
+            return False
+        desired = (f"ctgp={want},dtgp={want} (boost={want})")
+        self.record(
+            "gpu_boost(ctgp/dtgp): "
+            f"{format_state(before['ctgp'], before['dtgp'])} -> {desired}"
+        )
+        if self.dry_run:
+            return True
+        self.fs.write(self.config.sysfs / "boost", f"{want}\n")
+        after = self.read_wmi_state()
+        if after["ctgp"] != want or after["dtgp"] != want:
+            raise HardwareError(
+                "CTGP/DTGP 未按预期生效: "
+                f"{format_state(after['ctgp'], after['dtgp'])}，期望 {desired}"
+            )
+        return True
+
+    def _service_active(self, service: str) -> bool:
+        result = self.runner.run(["systemctl", "is-active", service], timeout=6)
+        return result.returncode == 0 and result.stdout.strip() == "active"
+
+    def _ensure_nvidia_powerd_active(self) -> None:
+        """Ensure nvidia-powerd is running; never restart it.
+
+        Restarting nvidia-powerd on this platform has been observed to emit
+        `ERROR! DPFC failed (2 8 13)` and drop the enforced GPU limit to ~80W.
+        Starting an inactive daemon is safe, and the subsequent WMI performance
+        write lets DPFC negotiate the 115W ceiling again.
+        """
+        if self._service_active("nvidia-powerd.service"):
+            return
+        self.record("nvidia-powerd: inactive -> start（只启动，不重启）")
+        if self.dry_run:
+            return
+        result = self.runner.run(
+            ["systemctl", "start", "nvidia-powerd.service"],
+            timeout=25,
+            mutating=True,
+        )
+        if result.returncode != 0:
+            raise HardwareError(
+                "启动 nvidia-powerd 失败: "
+                f"{(result.stderr or result.stdout).strip() or result.returncode}"
+            )
+        for _ in range(10):
+            if self._service_active("nvidia-powerd.service"):
+                return
+            self._sleep(0.5)
+        raise HardwareError("nvidia-powerd 启动后未进入 active 状态")
+
+    def _gpu_limit_actual(self) -> float | None:
+        gpu, _ = self.read_gpu_safe()
+        return None if not gpu else gpu.get("enforced_limit_w")
+
+    def _gpu_limit_reached(self, watts: int) -> bool:
+        actual = self._gpu_limit_actual()
+        if actual is None:
+            return False
+        return actual >= watts - PERFORMANCE_GPU_MARGIN_W
+
+    def _wait_for_gpu_limit(self, watts: int) -> bool:
+        for attempt in range(GPU_LIMIT_POLL_ATTEMPTS):
+            if self._gpu_limit_reached(watts):
+                return True
+            if attempt + 1 < GPU_LIMIT_POLL_ATTEMPTS:
+                self._sleep(GPU_LIMIT_POLL_INTERVAL_S)
+        return False
+
+    def _ensure_performance_gpu(
+        self,
+        spec: ModeSpec,
+        *,
+        force: bool,
+        same_mode: bool,
+    ) -> None:
+        wmi = self.read_wmi_state()
+        wmi_ok = (
+            wmi["ctgp"] == 1
+            and wmi["dtgp"] == 1
+            and wmi["power_budget"] == str(self.config.performance_power_budget_param)
+            and wmi["thermal_profile"] == self.config.thermal_profile
+        )
+        if same_mode and not force and wmi_ok and self._gpu_limit_reached(spec.gpu_watts):
+            return
+
+        self._ensure_nvidia_powerd_active()
+        # Lift a lower --power-limit left by quiet/balanced if nvidia-smi -pl is
+        # supported. If the command is rejected, WMI/DPFC below still provides
+        # the target ceiling on this platform.
+        current = self._gpu_limit_actual()
+        if current is None or current < spec.gpu_watts - GPU_TOLERANCE_W:
+            self._set_gpu_limit(spec.gpu_watts, required=False)
+
+        should_apply = (
+            force
+            or not same_mode
+            or not wmi_ok
+            or not self._gpu_limit_reached(spec.gpu_watts)
+        )
+        if not should_apply:
+            return
+
+        self._apply_wmi_performance()
+        if self.dry_run:
+            return
+        if self._wait_for_gpu_limit(spec.gpu_watts):
+            return
+
+        # Verified recovery path: on this HP OMEN, a second WMI performance
+        # write while nvidia-powerd stays running restores 115W even when a
+        # service restart produced DPFC failed. Never restart nvidia-powerd.
+        self.record(
+            "performance 下 GPU 上限未恢复到目标值，"
+            "重新应用一次 WMI performance（不重启 nvidia-powerd）",
+            logging.WARNING,
+        )
+        self._apply_wmi_performance()
+        if self._wait_for_gpu_limit(spec.gpu_watts):
+            return
+        actual = self._gpu_limit_actual()
+        self.record(
+            f"performance 已写入 WMI，但 enforced.power.limit 仍为 "
+            f"{'unknown' if actual is None else f'{actual:.2f} W'} "
+            f"（目标 {spec.gpu_watts}W）；当前为降级状态，"
+            "可再次运行 sudo power-mode set performance --force",
+            logging.WARNING,
+        )
+
+    def _apply_wmi_performance(self) -> bool:
+        before = self.read_wmi_state()
+        budget = self.config.performance_power_budget_param
+        profile = self.config.thermal_profile
+        target = (
+            f"ctgp=1,dtgp=1 thermal_profile=0x{profile:02x} "
+            f"power_budget_param={budget}"
+        )
+        self.record(
+            "wmi_performance: "
+            f"{format_state(before['ctgp'], before['dtgp'])} "
+            f"thermal=0x{(before['thermal_profile'] or 0):02x} "
+            f"budget_param={before['power_budget'] or 'unknown'} -> {target}"
+        )
+        if self.dry_run:
+            return True
+
+        if before["power_budget"] != str(budget):
+            self.fs.write(
+                self.config.module_sysfs / "power_budget", f"{budget}\n"
+            )
+        if before["thermal_profile"] != profile:
+            self.fs.write(
+                self.config.sysfs / "thermal_profile", f"{profile}\n"
+            )
+        # performance_store() runs: 0x1A thermal profile -> 0x22 CTGP/DTGP ->
+        # 0x29 TPP. It also reloads the EC/SMU power table, so CPU limits must
+        # be written afterwards.
+        self.fs.write(self.config.sysfs / "performance", "1\n")
+
+        after = self.read_wmi_state()
+        if after["ctgp"] != 1 or after["dtgp"] != 1:
+            raise HardwareError(
+                "WMI performance 未生效: "
+                f"{format_state(after['ctgp'], after['dtgp'])} "
+                f"last_error={self.read_optional(self.config.sysfs / 'last_error') or '-'}"
+            )
+        return True
+
+    def _set_gpu_limit(self, watts: int, *, required: bool = True) -> bool:
+        try:
+            current = self.read_gpu()
+        except PowerModeError as exc:
+            if required:
+                raise
+            self.record(f"读取 GPU 上限失败: {exc}；跳过 nvidia-smi -pl", logging.WARNING)
+            return False
+        enforced = current.get("enforced_limit_w")
+        if enforced is not None and abs(enforced - watts) <= GPU_TOLERANCE_W:
+            return True
+        self.record(
+            f"gpu_enforced_limit: "
+            f"{'unknown' if enforced is None else f'{enforced:.2f} W'} -> {watts} W"
+        )
+        if self.dry_run:
+            return True
+        result = self.runner.run(
+            ["nvidia-smi", "-pl", str(watts)], timeout=15, mutating=True
+        )
+        failure: str | None = None
+        if result.returncode != 0:
+            failure = (
+                f"nvidia-smi -pl {watts} 失败: "
+                f"{(result.stderr or result.stdout).strip() or result.returncode}"
+            )
+        else:
+            try:
+                after = self.read_gpu()
+            except PowerModeError as exc:
+                if required:
+                    raise
+                self.record(f"nvidia-smi -pl 后读取 GPU 上限失败: {exc}", logging.WARNING)
+                return False
+            actual = after.get("enforced_limit_w")
+            if actual is None or actual > watts + GPU_TOLERANCE_W:
+                failure = f"GPU 上限回读异常: 期望 <= {watts}W，实际 {actual!r}W"
+            elif actual + GPU_TOLERANCE_W < watts:
+                self.record(
+                    f"gpu_enforced_limit 回读为 {actual:.2f}W"
+                    f"（低于目标 {watts}W，可能受固件/DPFC 限制）",
+                    logging.WARNING,
+                )
+        if failure is None:
+            return True
+        if required:
+            raise HardwareError(failure)
+        self.record(
+            failure + "；继续使用现有/固件默认 GPU 上限",
+            logging.WARNING,
+        )
+        return False
+
+    def _set_ppd(self, profile: str) -> None:
+        before = self.read_ppd()
+        if before == profile:
+            return
+        self.record(f"ppd: {before or 'unknown'} -> {profile}")
+        if self.dry_run:
+            return
+        result = self.runner.run(
+            ["powerprofilesctl", "set", profile], timeout=10, mutating=True
+        )
+        if result.returncode != 0:
+            raise HardwareError(
+                f"powerprofilesctl set {profile} 失败: "
+                f"{(result.stderr or result.stdout).strip() or result.returncode}"
+            )
+        after = self.read_ppd()
+        if after is not None and after != profile:
+            raise HardwareError(f"powerprofilesctl 回读异常: 期望 {profile}，实际 {after}")
+
+    def _set_cpu_limits(
+        self,
+        spec: ModeSpec,
+        *,
+        skip_if_same: bool = False,
+        previous_limits: Mapping[str, Any] | None = None,
+    ) -> None:
+        before = self.read_cpu_limits()
+        targets = {
+            "stapm_mw": spec.cpu_stapm_mw,
+            "fast_mw": spec.cpu_fast_mw,
+            "slow_mw": spec.cpu_slow_mw,
+        }
+        if skip_if_same:
+            if before and all(
+                abs(before.get(key, -10**9) - value) <= CPU_TOLERANCE_MW
+                for key, value in targets.items()
+            ):
+                return
+            # Fire Range v0.19.0 cannot read the power metric table via
+            # `ryzenadj -i`, even as root. For an idempotent same-mode call,
+            # trust the previously saved limits instead of issuing a redundant
+            # SMU write. Boot/resume reconcile explicitly disables this skip.
+            if before is None and isinstance(previous_limits, Mapping):
+                saved = {
+                    "stapm_mw": previous_limits.get(
+                        "cpu_stapm_mw", previous_limits.get("stapm_mw")
+                    ),
+                    "fast_mw": previous_limits.get(
+                        "cpu_fast_mw", previous_limits.get("fast_mw")
+                    ),
+                    "slow_mw": previous_limits.get(
+                        "cpu_slow_mw", previous_limits.get("slow_mw")
+                    ),
+                }
+                try:
+                    saved_matches = all(
+                        abs(int(saved[key]) - value) <= CPU_TOLERANCE_MW
+                        for key, value in targets.items()
+                    )
+                except (TypeError, ValueError):
+                    saved_matches = False
+                if saved_matches:
+                    self.record(
+                        "cpu_limits: 回读不可用，已保存档位与目标一致，跳过重复写入"
+                    )
+                    return
+        self.record(
+            f"cpu_limits: {format_cpu_limits(before)} -> "
+            f"stapm={spec.cpu_stapm_mw / 1000:.1f}W "
+            f"fast={spec.cpu_fast_mw / 1000:.1f}W "
+            f"slow={spec.cpu_slow_mw / 1000:.1f}W"
+        )
+        if self.dry_run:
+            return
+        argv = [
+            "ryzenadj",
+            f"--stapm-limit={spec.cpu_stapm_mw}",
+            f"--fast-limit={spec.cpu_fast_mw}",
+            f"--slow-limit={spec.cpu_slow_mw}",
+        ]
+        result = self.runner.run(argv, timeout=25, mutating=True)
+        if result.returncode != 0:
+            raise HardwareError(
+                "ryzenadj 写入失败: "
+                f"{(result.stderr or result.stdout).strip() or result.returncode}"
+            )
+        after = self.read_cpu_limits()
+        if after is None:
+            self.record(
+                "cpu_limits 回读不可用（Fire Range 不支持 ryzenadj 监控表，或当前用户无权限）；"
+                "ryzenadj 返回成功，按成功处理，无法回读验证",
+                logging.WARNING,
+            )
+            return
+        for key, target in targets.items():
+            if abs(after.get(key, -10**9) - target) > CPU_TOLERANCE_MW:
+                raise HardwareError(
+                    f"CPU 上限回读异常: {key} 期望 {target}mW，实际 {after.get(key)}mW"
+                )
+
+    # ---------- mode apply / rollback ----------
+
+    def _previous_mode(self, state: Mapping[str, Any] | None) -> str | None:
+        if state and state.get("mode") in MODES:
+            return str(state["mode"])
+        return None
+
+    def _apply_mode(
+        self,
+        mode: str,
+        *,
+        save_state: bool,
+        rollback_on_error: bool,
+        force: bool = False,
+        reassert_cpu: bool = False,
+    ) -> dict[str, Any]:
+        spec = self.config.mode(mode)
+        previous_state = self.read_state()
+        previous_mode = self._previous_mode(previous_state)
+        snapshot = self.capture_snapshot()
+        same_mode = previous_mode == mode
+
+        self.record(f"apply mode={mode} dry_run={int(self.dry_run)}")
+        gpu_limit_ok = True
+        try:
+            # Cooling first: firmware automatic fan control; no forced minimum PWM.
+            self._set_fan_auto()
+
+            if spec.reapply_wmi_performance:
+                self._ensure_performance_gpu(
+                    spec,
+                    force=force,
+                    same_mode=same_mode,
+                )
+                gpu_limit_ok = True if self.dry_run else self._gpu_limit_reached(spec.gpu_watts)
+            else:
+                self._set_boost(spec.dynamic_boost)
+                gpu_limit_ok = self._set_gpu_limit(
+                    spec.gpu_watts,
+                    required=spec.dynamic_boost,
+                )
+                if not gpu_limit_ok:
+                    self.record(
+                        f"{mode} 档 GPU {spec.gpu_watts}W 上限不可写；"
+                        "Dynamic Boost 已关闭，使用固件基础功耗上限，"
+                        "继续应用 CPU/风扇策略",
+                        logging.WARNING,
+                    )
+
+            self._set_ppd(spec.ppd)
+            # CPU limits last: performance_store() reloads the SMU table and
+            # would otherwise erase a previously written ryzenadj limit.
+            previous_limits = (
+                previous_state.get("limits")
+                if previous_state
+                and isinstance(previous_state.get("limits"), Mapping)
+                else None
+            )
+            self._set_cpu_limits(
+                spec,
+                skip_if_same=same_mode and not force and not reassert_cpu,
+                previous_limits=previous_limits,
+            )
+        except Exception as exc:
+            self.record(f"apply mode={mode} 失败: {exc}", logging.ERROR)
+            if rollback_on_error:
+                self._rollback(previous_mode, snapshot)
+            raise
+
+        gpu_after, _ = self.read_gpu_safe()
+        effective_ppd = self.read_ppd() or spec.ppd
+        new_state: dict[str, Any] = {
+            "version": 1,
+            "mode": mode,
+            "applied_at": now_iso(),
+            "limits": {
+                "cpu_stapm_mw": spec.cpu_stapm_mw,
+                "cpu_fast_mw": spec.cpu_fast_mw,
+                "cpu_slow_mw": spec.cpu_slow_mw,
+                "gpu_watts": spec.gpu_watts,
+                "dynamic_boost": spec.dynamic_boost,
+            },
+            "effective": {
+                "ppd": effective_ppd,
+                "gpu_enforced_watts": None if not gpu_after else gpu_after.get("enforced_limit_w"),
+                "gpu_limit_ok": gpu_limit_ok,
+            },
+        }
+
+        if save_state:
+            if self.read_json("baseline.json") is None:
+                self.write_json("baseline.json", snapshot)
+            self.write_json("state.json", new_state)
+
+        if not self.dry_run:
+            self.record(
+                f"mode={mode} 已应用: gpu={spec.gpu_watts}W "
+                f"cpu={spec.cpu_stapm_mw / 1000:.0f}/"
+                f"{spec.cpu_fast_mw / 1000:.0f}/"
+                f"{spec.cpu_slow_mw / 1000:.0f}W "
+                f"ppd={effective_ppd} dynamic_boost={int(spec.dynamic_boost)}"
+            )
+        return new_state
+
+    def _restore_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        wmi = snapshot.get("wmi") or {}
+        try:
+            self._set_fan_auto()
+        except Exception as exc:
+            self.record(f"回滚 fan_mode 失败: {exc}", logging.ERROR)
+
+        ctgp = wmi.get("ctgp")
+        dtgp = wmi.get("dtgp")
+        snapshot_boost = ctgp == 1 and dtgp == 1
+        gpu = snapshot.get("gpu") or {}
+        restore_watts = gpu.get("enforced_limit_w")
+        if restore_watts is None:
+            restore_watts = gpu.get("default_limit_w")
+
+        try:
+            if snapshot_boost:
+                self._ensure_nvidia_powerd_active()
+                self._apply_wmi_performance()
+            elif ctgp is not None and dtgp is not None:
+                self._set_boost(False)
+        except Exception as exc:
+            self.record(f"回滚 WMI/CTGP-DTGP 失败: {exc}", logging.ERROR)
+
+        if restore_watts is not None:
+            try:
+                # Best-effort only: WMI performance already restores the 115W
+                # ceiling when snapshot_boost is true. A rejected -pl command
+                # must not abort the rest of the rollback.
+                self._set_gpu_limit(int(round(restore_watts)), required=False)
+            except PowerModeError as exc:
+                self.record(f"回滚 GPU 上限失败: {exc}", logging.ERROR)
+
+        ppd = snapshot.get("ppd") or self.config.restore_ppd
+        try:
+            self._set_ppd(ppd)
+        except Exception as exc:
+            self.record(f"回滚 PPD 失败: {exc}", logging.ERROR)
+
+        cpu = snapshot.get("cpu")
+        if isinstance(cpu, dict) and all(
+            key in cpu for key in ("stapm_mw", "fast_mw", "slow_mw")
+        ):
+            try:
+                self._set_cpu_limits(
+                    ModeSpec(
+                        ppd=ppd,
+                        cpu_stapm_mw=int(cpu["stapm_mw"]),
+                        cpu_fast_mw=int(cpu["fast_mw"]),
+                        cpu_slow_mw=int(cpu["slow_mw"]),
+                        gpu_watts=int(round(restore_watts or 80)),
+                        dynamic_boost=snapshot_boost,
+                    )
+                )
+            except Exception as exc:
+                self.record(f"回滚 CPU 上限失败: {exc}", logging.ERROR)
+        else:
+            self.record(
+                "无法读取切换前 CPU 上限，未写回猜测值；重启可恢复固件默认",
+                logging.WARNING,
+            )
+
+    def _rollback(
+        self, previous_mode: str | None, snapshot: Mapping[str, Any]
+    ) -> None:
+        self.record(
+            f"开始回滚到 {previous_mode or '切换前快照'}",
+            logging.WARNING,
+        )
+        try:
+            if previous_mode in MODES:
+                # The active state file still contains previous_mode; force a
+                # fresh write of every limit because the failed attempt can
+                # leave any subset applied.
+                self._apply_mode(
+                    previous_mode,
+                    save_state=False,
+                    rollback_on_error=False,
+                    force=True,
+                )
+            else:
+                self._restore_snapshot(snapshot)
+            self.record("回滚完成", logging.WARNING)
+        except Exception as exc:
+            self.record(
+                f"自动回滚未完全成功: {exc}；建议执行 sudo reboot 或手动检查 power-mode status",
+                logging.ERROR,
+            )
+
+    def set_mode(self, mode: str, *, force: bool = False) -> dict[str, Any]:
+        self.preflight(mode)
+        return self._apply_mode(
+            mode,
+            save_state=True,
+            rollback_on_error=True,
+            force=force,
+        )
+
+    def reconcile(self) -> int:
+        state = self.read_state()
+        mode = self._previous_mode(state)
+        if not mode:
+            self.record("没有已保存的档位，无需恢复")
+            return 0
+        self.preflight(mode)
+        # Boot/resume reconciliation deliberately reasserts the CPU limit even
+        # when the saved mode is unchanged; Fire Range has no readback table.
+        self._apply_mode(
+            mode,
+            save_state=False,
+            rollback_on_error=True,
+            reassert_cpu=True,
+        )
+        return 0
+
+    def shutdown(self) -> int:
+        """Disarm CTGP/DTGP and restore firmware auto fan during shutdown."""
+        if not self.fs.exists(self.config.sysfs / "gpu_state"):
+            self.record("omen_wmi_boost sysfs 不存在，跳过关机清理")
+            return 0
+        self.require_root()
+        try:
+            before = self.read_wmi_state()
+            if before["fan_mode"] != "auto":
+                self.record(f"fan_mode: {before['fan_mode'] or 'unknown'} -> auto")
+                if not self.dry_run:
+                    self.fs.write(self.config.sysfs / "fan_mode", "auto\n")
+            if before["ctgp"] != 0 or before["dtgp"] != 0:
+                self.record(
+                    "shutdown disarm: "
+                    f"{format_state(before['ctgp'], before['dtgp'])} -> ctgp=0,dtgp=0"
+                )
+                if not self.dry_run:
+                    self.fs.write(self.config.sysfs / "boost", "0\n")
+        except Exception as exc:
+            self.record(f"关机清理失败: {exc}", logging.ERROR)
+            return 1
+        return 0
+
+    def power_event(self) -> int:
+        """Handle AC unplug events without leaving a 115W ceiling active."""
+        state = self.read_state()
+        mode = self._previous_mode(state)
+        if not mode:
+            self.record("power-event: 未保存档位，跳过")
+            return 0
+        if mode != "performance":
+            return 0
+        ac_online = self.read_ac_online()
+        if ac_online is not False:
+            return 0
+
+        self.record("检测到拔电：performance 自动降为 balanced", logging.WARNING)
+        self.require_root()
+        try:
+            self.preflight("balanced")
+            self._apply_mode("balanced", save_state=True, rollback_on_error=False)
+            self.record("拔电降档完成: performance -> balanced", logging.WARNING)
+            return 0
+        except Exception as exc:
+            self.record(f"拔电降为 balanced 失败: {exc}; 尝试 quiet", logging.ERROR)
+        try:
+            self.check_required_sysfs()
+            self._apply_mode("quiet", save_state=True, rollback_on_error=False)
+            self.record("拔电降档完成: performance -> quiet", logging.WARNING)
+            return 0
+        except Exception as exc:
+            self.record(f"紧急 quiet 降档也失败: {exc}; 请立即重启", logging.CRITICAL)
+            return 1
+
+    def restore(self) -> int:
+        self.require_root()
+        self.check_required_sysfs()
+        baseline = self.read_json("baseline.json")
+        self.record("restore: 使用 baseline.json 回滚" if baseline else "restore: 无 baseline，使用保守默认值")
+        if baseline:
+            self._restore_snapshot(baseline)
+        else:
+            self._set_fan_auto()
+            self._set_boost(False)
+            try:
+                gpu = self.read_gpu()
+                default_watts = gpu.get("default_limit_w")
+                if default_watts is not None:
+                    self._set_gpu_limit(int(round(default_watts)), required=False)
+            except PowerModeError as exc:
+                self.record(f"读取 GPU 默认上限失败: {exc}", logging.WARNING)
+            self._set_ppd(self.config.restore_ppd)
+        self.write_json(
+            "state.json",
+            {
+                "version": 1,
+                "mode": None,
+                "restored_at": now_iso(),
+            },
+        )
+        self.record("restore 完成；下次启动不会自动应用任何档位")
+        return 0
+
+    # ---------- PPD / Noctalia sync ----------
+
+    def sync_from_ppd_profile(self, profile: str | None = None) -> bool:
+        """Apply the three-mode profile corresponding to a PPD ActiveProfile."""
+        if profile is None:
+            profile = self.read_ppd()
+        mode = PPD_TO_MODE.get(profile or "")
+        if not mode:
+            self.logger.warning("ppd_sync: 无法识别 PPD profile=%r", profile)
+            return False
+
+        state = self.read_state()
+        current = self._previous_mode(state)
+        if current == mode:
+            return False
+
+        self.logger.info("ppd_sync: profile=%s -> mode=%s", profile, mode)
+        try:
+            self.set_mode(mode)
+            return True
+        except SafetyError as exc:
+            self.logger.warning("ppd_sync: 无法应用 %s: %s", mode, exc)
+            if mode == "performance" and self.read_ac_online() is False:
+                previous = current or "balanced"
+                try:
+                    revert_ppd = self.config.mode(previous).ppd
+                except SafetyError:
+                    revert_ppd = "balanced"
+                try:
+                    self._set_ppd(revert_ppd)
+                    self.logger.info("ppd_sync: 未接电源，PPD 已退回 %s", revert_ppd)
+                except Exception as revert_exc:
+                    self.logger.error("ppd_sync: 回退 PPD 失败: %s", revert_exc)
+            return False
+        except PowerModeError as exc:
+            self.logger.error("ppd_sync: 应用 %s 失败: %s", mode, exc)
+            return False
+
+    def run_ppd_watch(self) -> int:
+        """Watch PPD profile changes (used by the Noctalia panel) and sync."""
+        self.require_root()
+        gdbus = shutil.which("gdbus")
+        if not gdbus:
+            fallback = Path("/usr/sbin/gdbus")
+            gdbus = str(fallback) if fallback.exists() else None
+        if not gdbus:
+            raise SafetyError("缺少 gdbus（glib2），无法监听 PPD 变化")
+
+        cmd = [
+            gdbus,
+            "monitor",
+            "--system",
+            "--dest",
+            PPD_MONITOR_SERVICE,
+            "--object-path",
+            PPD_MONITOR_PATH,
+        ]
+        self.logger.info("ppd_sync: 开始监听 %s", PPD_MONITOR_SERVICE)
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        stop = False
+
+        def _handle_signal(signum: int, frame: Any) -> None:
+            nonlocal stop
+            stop = True
+            if proc.poll() is None:
+                proc.terminate()
+
+        old_term = signal.signal(signal.SIGTERM, _handle_signal)
+        old_int = signal.signal(signal.SIGINT, _handle_signal)
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop:
+                    break
+                profile = parse_ppd_profile_signal(line)
+                if not profile:
+                    continue
+                self.logger.info("ppd_sync: PPD ActiveProfile=%s", profile)
+                # Coalesce rapid clicks and let a CLI-initiated state.json save
+                # finish before deciding whether this is an external change.
+                self._sleep(0.35)
+                self.sync_from_ppd_profile()
+            rc = proc.wait()
+            if not stop and rc != 0:
+                raise HardwareError(f"gdbus monitor 退出: {rc}")
+            return 0
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+    # ---------- fan guard / status ----------
+
+    def run_fan_guard(self, *, interval: float = 1.0, once: bool = False) -> int:
+        self.require_root()
+        self.check_required_sysfs()
+        if not self.fs.exists(self.config.sysfs / "fan_speed"):
+            raise SafetyError("omen_wmi_boost 缺少 fan_speed 接口")
+
+        active = self.read_optional(self.config.sysfs / "fan_mode") == "manual"
+        last_speed: int | None = None
+        gpu_c: float | None = None
+        tick = 0
+        stop = False
+
+        def _handle_signal(signum: int, frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        old_term = signal.signal(signal.SIGTERM, _handle_signal)
+        old_int = signal.signal(signal.SIGINT, _handle_signal)
+        try:
+            while not stop:
+                cpu_c = self.read_cpu_temp()
+                # CPU Tctl is cheap sysfs I/O and sampled every tick. GPU temp
+                # needs nvidia-smi; refresh it every other tick (2s at 1s loop).
+                if tick % FAN_GUARD_GPU_REFRESH_TICKS == 0:
+                    gpu_info, _ = self.read_gpu_safe()
+                    if gpu_info is not None:
+                        gpu_c = gpu_info.get("temperature_c")
+                tick += 1
+                new_active, target = fan_guard_target(cpu_c, gpu_c, active=active)
+
+                cpu_s = "?" if cpu_c is None else f"{cpu_c:.1f}C"
+                gpu_s = "?" if gpu_c is None else f"{gpu_c:.1f}C"
+                current_mode = self.read_optional(self.config.sysfs / "fan_mode")
+                if target is None:
+                    if current_mode != "auto":
+                        self.logger.info(
+                            "fan_guard: cpu=%s gpu=%s -> fan auto", cpu_s, gpu_s
+                        )
+                        self._set_fan_auto()
+                    active = False
+                    last_speed = None
+                else:
+                    active = True
+                    if current_mode != "manual" or last_speed != target:
+                        self.logger.info(
+                            "fan_guard: cpu=%s gpu=%s -> manual speed=%d",
+                            cpu_s,
+                            gpu_s,
+                            target,
+                        )
+                        self._set_fan_manual(target)
+                    last_speed = target
+
+                if once or self.dry_run:
+                    break
+                self._sleep(max(0.25, float(interval)))
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+            if not once and not self.dry_run:
+                try:
+                    if self.read_optional(self.config.sysfs / "fan_mode") != "auto":
+                        self.logger.info("fan_guard: restoring fan auto on exit")
+                        self._set_fan_auto()
+                except Exception as exc:
+                    self.logger.warning("fan_guard: restore auto failed: %s", exc)
+        return 0
+
+    # ---------- status / probe ----------
+
+    def collect_status(self) -> dict[str, Any]:
+        state = self.read_state()
+        gpu, gpu_error = self.read_gpu_safe()
+        cpu_actual = self.read_cpu_limits()
+        effective = state.get("effective") if state else None
+        return {
+            "mode": state.get("mode") if state else None,
+            "applied_at": state.get("applied_at") if state else None,
+            "configured_limits": state.get("limits") if state else None,
+            "gpu_limit_ok": (
+                effective.get("gpu_limit_ok")
+                if isinstance(effective, Mapping)
+                else None
+            ),
+            "ac_online": self.read_ac_online(),
+            "ppd": self.read_ppd(),
+            "nvidia_powerd_active": self.read_services(
+                ("nvidia-powerd.service",)
+            )["nvidia-powerd.service"],
+            "conflict_services": self.read_services(self.config.conflict_services),
+            "cpu_actual_mw": cpu_actual,
+            "cpu_readback_available": cpu_actual is not None,
+            "cpu_tctl_c": self.read_cpu_temp(),
+            "gpu": gpu,
+            "gpu_error": gpu_error,
+            "wmi": self.read_wmi_state(),
+            "fans": self.read_fans(),
+        }
+
+    def collect_probe(self) -> dict[str, Any]:
+        platform_profile = Path("/sys/firmware/acpi/platform_profile")
+        platform_choices = Path("/sys/firmware/acpi/platform_profile_choices")
+        gpu, gpu_error = self.read_gpu_safe()
+        ppd_get = self.runner.run(["powerprofilesctl", "get"], timeout=8)
+        ppd_list = self.runner.run(["powerprofilesctl", "list"], timeout=8)
+        ryzenadj_info = self.runner.run(["ryzenadj", "-i"], timeout=15)
+
+        hwmon: list[dict[str, Any]] = []
+        for entry in self.fs.iterdir(self.config.hwmon_root):
+            item: dict[str, Any] = {
+                "path": str(entry),
+                "name": self.read_optional(entry / "name"),
+                "fans": {},
+                "pwm": {},
+                "temps": {},
+            }
+            for child in self.fs.iterdir(entry):
+                raw = self.read_optional(child)
+                if child.name.startswith("fan") and child.name.endswith("_input"):
+                    item["fans"][child.name] = raw
+                elif child.name.startswith("pwm"):
+                    item["pwm"][child.name] = raw
+                elif child.name.endswith("_label"):
+                    item["temps"][child.name] = raw
+            if item["fans"] or item["pwm"] or item["name"] in {"k10temp", "hp", "acpi_fan"}:
+                hwmon.append(item)
+
+        powercap: list[dict[str, Any]] = []
+        for entry in self.fs.iterdir(Path("/sys/class/powercap")):
+            item = {"path": str(entry), "name": self.read_optional(entry / "name"), "constraints": {}}
+            for child in self.fs.iterdir(entry):
+                if child.name.startswith("constraint_"):
+                    value = self.read_optional(child)
+                    if value is not None:
+                        item["constraints"][child.name] = value
+            if item["name"] is not None:
+                powercap.append(item)
+
+        modules: dict[str, Any] = {}
+        for mod in ("hp_wmi", "omen_wmi_boost", "acpi_call", "ec_sys", "rapl"):
+            loaded = self.fs.exists(Path("/sys/module") / mod)
+            info = self.runner.run(["modinfo", mod], timeout=8)
+            modules[mod] = {"loaded": loaded, "available": info.returncode == 0}
+
+        return {
+            "platform_profile": {
+                "exists": self.fs.exists(platform_profile),
+                "value": self.read_optional(platform_profile),
+                "choices_exists": self.fs.exists(platform_choices),
+                "choices": self.read_optional(platform_choices),
+            },
+            "power_profiles": {
+                "get_rc": ppd_get.returncode,
+                "current": ppd_get.stdout.strip() or ppd_get.stderr.strip(),
+                "list": ppd_list.stdout.strip() or ppd_list.stderr.strip(),
+            },
+            "ryzenadj_info": {
+                "returncode": ryzenadj_info.returncode,
+                "stdout": ryzenadj_info.stdout.strip(),
+                "stderr": ryzenadj_info.stderr.strip(),
+            },
+            "gpu": gpu,
+            "gpu_error": gpu_error,
+            "nvidia_power_report": self.runner.run(
+                ["nvidia-smi", "-q", "-d", "POWER"], timeout=12
+            ).stdout.strip(),
+            "wmi": self.read_wmi_state(),
+            "hwmon": hwmon,
+            "powercap": powercap,
+            "modules": modules,
+            "tools": {
+                name: shutil.which(name)
+                for name in ("nvidia-smi", "powerprofilesctl", "ryzenadj", "cpupower")
+            },
+        }
+
+
+def _print_status_human(data: Mapping[str, Any]) -> None:
+    def fmt(value: Any, suffix: str = "") -> str:
+        return "未知" if value is None else f"{value}{suffix}"
+
+    ac = {True: "在线", False: "未连接", None: "未知"}[data.get("ac_online")]
+    print(f"档位: {data.get('mode') or '未设置'}")
+    print(f"最近应用: {data.get('applied_at') or '-'}")
+    print(f"交流电源: {ac}")
+
+    gpu_limit_ok = data.get("gpu_limit_ok")
+    if gpu_limit_ok is None:
+        gpu_check = "未设置" if data.get("mode") is None else "未知"
+    else:
+        gpu_check = "已确认" if gpu_limit_ok else "部分降级（目标 GPU 上限未生效，使用固件基础上限）"
+    print(f"GPU 档位校验: {gpu_check}")
+
+    configured = data.get("configured_limits")
+    if isinstance(configured, Mapping):
+        print(
+            "CPU 配置: "
+            f"STAPM {configured.get('cpu_stapm_mw', 0) / 1000:.1f}W / "
+            f"fast {configured.get('cpu_fast_mw', 0) / 1000:.1f}W / "
+            f"slow {configured.get('cpu_slow_mw', 0) / 1000:.1f}W"
+        )
+    else:
+        print("CPU 配置: 未设置")
+    actual_cpu = data.get("cpu_actual_mw")
+    if actual_cpu:
+        print(f"CPU 实际上限: {format_cpu_limits(actual_cpu)}")
+    else:
+        print("CPU 回读: 不可用（Fire Range 的 ryzenadj 不支持监控表；显示已保存的配置值）")
+    print(f"CPU Tctl: {fmt(data.get('cpu_tctl_c'), '°C')}")
+    print(f"PPD: {data.get('ppd') or '不可用'}")
+    powerd = data.get("nvidia_powerd_active")
+    print(f"nvidia-powerd: {'active' if powerd else 'inactive' if powerd is not None else '未知'}")
+    conflicts = data.get("conflict_services") or {}
+    active_conflicts = [name for name, active in conflicts.items() if active]
+    print("旧策略服务: " + (", ".join(active_conflicts) if active_conflicts else "无冲突"))
+
+    gpu = data.get("gpu")
+    if gpu:
+        draw = gpu.get("power_draw_w")
+        limit = gpu.get("enforced_limit_w")
+        default = gpu.get("default_limit_w")
+        maximum = gpu.get("max_limit_w")
+        temp = gpu.get("temperature_c")
+        util = gpu.get("utilization_pct")
+        print(f"GPU: {gpu.get('name')}")
+        print(
+            "GPU 状态: "
+            f"当前 {fmt(draw, 'W')} / 上限 {fmt(limit, 'W')} "
+            f"(默认 {fmt(default, 'W')}, 最大 {fmt(maximum, 'W')}) / "
+            f"温度 {fmt(temp, '°C')} / 利用率 {fmt(util, '%')}"
+        )
+    else:
+        print(f"GPU: 不可用（{data.get('gpu_error') or '未知原因'}）")
+
+    wmi = data.get("wmi") or {}
+    thermal = wmi.get("thermal_profile")
+    print(
+        "WMI: "
+        f"{format_state(wmi.get('ctgp'), wmi.get('dtgp'))} / "
+        f"fan_mode={wmi.get('fan_mode') or '未知'} / "
+        f"thermal_profile={'未知' if thermal is None else f'0x{thermal:02x}'}"
+    )
+    fans = data.get("fans") or {}
+    rpm = fans.get("rpm") or {}
+    if rpm:
+        print("风扇: " + ", ".join(f"{key}={value} RPM" for key, value in rpm.items()))
+    else:
+        print("风扇: 转速不可读")
+
+
+def _print_status_json(data: Mapping[str, Any]) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _print_probe_human(data: Mapping[str, Any]) -> None:
+    pp = data.get("platform_profile", {})
+    print(f"platform_profile: {'存在' if pp.get('exists') else '不存在'}")
+    if pp.get("exists"):
+        print(f"  当前: {pp.get('value')}")
+        print(f"  可选: {pp.get('choices') or '未暴露 choices'}")
+
+    ppd = data.get("power_profiles", {})
+    print("power-profiles-daemon:")
+    print("  " + (ppd.get("list") or ppd.get("current") or "不可用").replace("\n", "\n  "))
+
+    gpu = data.get("gpu")
+    if gpu:
+        print(
+            "NVIDIA: "
+            f"{gpu.get('name')} | 当前 {gpu.get('power_draw_w')}W | "
+            f"enforced {gpu.get('enforced_limit_w')}W | "
+            f"default {gpu.get('default_limit_w')}W | "
+            f"范围 {gpu.get('min_limit_w')}–{gpu.get('max_limit_w')}W"
+        )
+    else:
+        print(f"NVIDIA: 不可用（{data.get('gpu_error')}）")
+
+    wmi = data.get("wmi") or {}
+    thermal = wmi.get("thermal_profile")
+    print(
+        "omen_wmi_boost: "
+        f"{format_state(wmi.get('ctgp'), wmi.get('dtgp'))} | "
+        f"fan_mode={wmi.get('fan_mode')} | "
+        f"thermal={'未知' if thermal is None else f'0x{thermal:02x}'} | "
+        f"power_budget_param={wmi.get('power_budget')} | auto_boost={wmi.get('auto_boost')}"
+    )
+
+    pwm = []
+    fan = []
+    for item in data.get("hwmon", []):
+        for name, value in item.get("fans", {}).items():
+            fan.append(f"{item.get('name')}/{name}={value}")
+        for name, value in item.get("pwm", {}).items():
+            pwm.append(f"{item.get('name')}/{name}={value}")
+    print("风扇转速: " + (", ".join(fan) if fan else "不可读"))
+    print("PWM 接口: " + (", ".join(pwm) if pwm else "无"))
+
+    constraints = []
+    for item in data.get("powercap", []):
+        for name, value in item.get("constraints", {}).items():
+            constraints.append(f"{item.get('name')}/{name}={value}")
+    print("RAPL 可写约束: " + (", ".join(constraints) if constraints else "未暴露 constraint_*_power_limit_uw"))
+
+    modules = data.get("modules", {})
+    print(
+        "内核模块: "
+        + ", ".join(
+            f"{name}={'loaded' if info.get('loaded') else 'not-loaded'}"
+            f"/{'available' if info.get('available') else 'missing'}"
+            for name, info in modules.items()
+        )
+    )
+
+
+def configure_logging(verbose: bool, log_file: Path | None = None) -> logging.Logger:
+    logger = logging.getLogger("hyperx-power-mode")
+    logger.handlers.clear()
+    logger.propagate = False
+    logger.setLevel(logging.INFO if verbose else logging.WARNING)
+    formatter = logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%dT%H:%M:%S%z"
+    )
+    stream = logging.StreamHandler(sys.stderr)
+    stream.setFormatter(formatter)
+    logger.addHandler(stream)
+    if log_file is not None:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            handler = logging.FileHandler(log_file, encoding="utf-8")
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+        except OSError as exc:
+            logger.warning("无法打开日志文件 %s: %s", log_file, exc)
+    return logger
+
+
+def default_config_path() -> Path:
+    env = os.environ.get("HYPERX_POWER_MODE_CONFIG")
+    if env:
+        return Path(env)
+    if DEFAULT_CONFIG.exists():
+        return DEFAULT_CONFIG
+    return SCRIPT_CONFIG
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="power-mode",
+        description="HP HyperX OMEN 16-ap1xxx 三档功耗/噪音切换",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="配置文件（默认 /etc/hyperx-power-mode/config.toml，仓库内则回退到 config/config.toml）",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="只打印计划，不写硬件/状态")
+    parser.add_argument(
+        "--allow-conflicts",
+        action="store_true",
+        help="即使检测到旧服务仍运行也继续（不安全，仅用于调试）",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    set_parser = sub.add_parser("set", help="切换到 quiet|balanced|performance")
+    set_parser.add_argument("mode", choices=MODES)
+    set_parser.add_argument("--force", action="store_true", help="即使是同一档位也重写")
+
+    status_parser = sub.add_parser("status", help="查看当前档位与硬件状态")
+    status_parser.add_argument("--json", action="store_true", help="JSON 输出，适合 waybar")
+
+    sub.add_parser("reconcile", help="按已保存档位重新应用（启动/唤醒用）")
+
+    restore_parser = sub.add_parser("restore", help="恢复切换前快照并停止自动恢复")
+    restore_parser.add_argument("--yes", action="store_true", help="确认执行回滚")
+
+    sub.add_parser("shutdown", help="关机前清除 CTGP/DTGP 并恢复自动风扇")
+
+    sub.add_parser("power-event", help="AC 变化事件：性能档拔电时自动降档")
+
+    fan_guard_parser = sub.add_parser(
+        "fan-guard", help="温度感知风扇保护守护程序（systemd 调用）"
+    )
+    fan_guard_parser.add_argument(
+        "--interval", type=float, default=1.0, help="CPU 采样间隔秒数（默认 1）"
+    )
+    fan_guard_parser.add_argument(
+        "--once", action="store_true", help="只执行一次决策后退出（调试）"
+    )
+
+    sub.add_parser(
+        "ppd-watch",
+        help="监听 Noctalia/PPD profile 变化并同步三档模式（systemd 调用）",
+    )
+
+    probe_parser = sub.add_parser("probe", help="只读输出本机可用接口")
+    probe_parser.add_argument("--json", action="store_true", help="JSON 输出")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config_path = args.config or default_config_path()
+
+    try:
+        config = load_config(config_path)
+    except (OSError, ValueError) as exc:
+        print(f"power-mode: 无法读取配置 {config_path}: {exc}", file=sys.stderr)
+        return 2
+
+    if args.command == "status":
+        logger = configure_logging(False)
+        manager = Manager(
+            config,
+            logger=logger,
+            dry_run=args.dry_run,
+            allow_conflicts=args.allow_conflicts,
+            check_root=False,
+            check_tools=False,
+        )
+        data = manager.collect_status()
+        if args.json:
+            _print_status_json(data)
+        else:
+            _print_status_human(data)
+        return 0
+
+    if args.command == "probe":
+        logger = configure_logging(False)
+        manager = Manager(
+            config,
+            logger=logger,
+            dry_run=True,
+            check_root=False,
+            check_tools=False,
+        )
+        data = manager.collect_probe()
+        if args.json:
+            _print_status_json(data)
+        else:
+            _print_probe_human(data)
+        return 0
+
+    log_file = None if args.dry_run else config.log_file
+    logger = configure_logging(True, log_file)
+    manager = Manager(
+        config,
+        logger=logger,
+        dry_run=args.dry_run,
+        allow_conflicts=args.allow_conflicts,
+    )
+
+    try:
+        if args.command == "fan-guard":
+            return manager.run_fan_guard(interval=args.interval, once=args.once)
+        if args.command == "ppd-watch":
+            return manager.run_ppd_watch()
+        if args.command == "set":
+            manager.set_mode(args.mode, force=args.force)
+            print(f"已切换到 {args.mode}。")
+            return 0
+        if args.command == "reconcile":
+            return manager.reconcile()
+        if args.command == "restore":
+            if not args.yes:
+                raise SafetyError("restore 会写回硬件设置，必须显式加 --yes")
+            return manager.restore()
+        if args.command == "shutdown":
+            return manager.shutdown()
+        if args.command == "power-event":
+            return manager.power_event()
+    except SafetyError as exc:
+        print(f"power-mode: {exc}", file=sys.stderr)
+        return 2
+    except PowerModeError as exc:
+        print(f"power-mode: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

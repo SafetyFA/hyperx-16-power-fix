@@ -348,16 +348,16 @@ def fan_guard_target(
     def cpu_speed(temp: float | None) -> int:
         if temp is None:
             return 20
-        if temp >= 92.0:
-            return 50
         if temp >= 87.0:
-            return 45
-        if temp >= 81.0:
-            return 38
+            return 50
+        if temp >= 83.0:
+            return 46
+        if temp >= 79.0:
+            return 41
         if temp >= 75.0:
-            return 32
+            return 35
         if temp >= 70.0:
-            return 26
+            return 28
         if temp >= 64.0:
             return 22
         return 20
@@ -367,15 +367,15 @@ def fan_guard_target(
             return 20
         if temp >= 85.0:
             return 50
-        if temp >= 79.0:
-            return 45
-        if temp >= 73.0:
-            return 38
-        if temp >= 67.0:
-            return 32
-        if temp >= 61.0:
-            return 26
-        if temp >= 56.0:
+        if temp >= 80.0:
+            return 46
+        if temp >= 75.0:
+            return 41
+        if temp >= 70.0:
+            return 35
+        if temp >= 65.0:
+            return 28
+        if temp >= 60.0:
             return 22
         return 20
 

@@ -540,9 +540,11 @@ class PowerModeTests(unittest.TestCase):
     def test_fan_guard_curve_keeps_idle_quiet_and_ramps_when_hot(self) -> None:
         self.assertEqual(fan_guard_target(50.0, 45.0, active=False), (False, None))
         self.assertEqual(fan_guard_target(68.0, 53.0, active=False), (False, None))
-        self.assertEqual(fan_guard_target(70.0, 50.0, active=False), (True, 26))
-        self.assertEqual(fan_guard_target(75.0, 50.0, active=False), (True, 32))
-        self.assertEqual(fan_guard_target(82.0, 52.0, active=True), (True, 38))
+        self.assertEqual(fan_guard_target(70.0, 50.0, active=False), (True, 28))
+        self.assertEqual(fan_guard_target(75.0, 50.0, active=False), (True, 35))
+        self.assertEqual(fan_guard_target(82.0, 52.0, active=True), (True, 41))
+        self.assertEqual(fan_guard_target(85.5, 52.0, active=True), (True, 46))
+        self.assertEqual(fan_guard_target(87.0, 53.0, active=True), (True, 50))
         self.assertEqual(fan_guard_target(93.0, 53.0, active=True), (True, 50))
         self.assertEqual(fan_guard_target(40.0, 85.0, active=False), (True, 50))
 
@@ -550,7 +552,7 @@ class PowerModeTests(unittest.TestCase):
         self.assertEqual(fan_guard_target(62.0, 55.0, active=True), (False, None))
         self.assertEqual(fan_guard_target(63.0, 55.0, active=True), (True, 20))
         self.assertEqual(fan_guard_target(64.0, 55.0, active=True), (True, 22))
-        self.assertEqual(fan_guard_target(70.0, 55.0, active=True), (True, 26))
+        self.assertEqual(fan_guard_target(70.0, 55.0, active=True), (True, 28))
         self.assertEqual(fan_guard_target(None, 60.0, active=True), (True, 22))
         self.assertEqual(fan_guard_target(None, 55.0, active=True), (False, None))
 
